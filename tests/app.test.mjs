@@ -33,7 +33,7 @@ test('Security: HTTP security headers are present on responses', async () => {
 });
 
 test('Security: API keys are masked and raw secret is never returned', async () => {
-  const secretKey = 'sk-test-super-secret-value-998877';
+  const secretKey = 'demo-key-super-secret-value-998877';
   const patchRes = await fetch(`${baseUrl}/api/connectors/chatgpt`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -46,7 +46,7 @@ test('Security: API keys are masked and raw secret is never returned', async () 
   const parsed = JSON.parse(rawBody);
   const chatgpt = parsed.connectors.find((c) => c.id === 'chatgpt');
   assert.equal(chatgpt.hasApiKey, true);
-  assert.equal(chatgpt.apiKeyMasked, 'sk-t••••98877'.replace('98877', '8877'));
+  assert.equal(chatgpt.apiKeyMasked, 'demo••••8877');
   assert.equal(chatgpt.apiKey, undefined);
 
   // Clean up key
