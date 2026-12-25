@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="nb-bg" x1="4" y1="4" x2="60" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E1B4B" />
+      <stop offset="55%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#090E1D" />
+    </linearGradient>
+    <linearGradient id="nb-arc-1" x1="12" y1="46" x2="52" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#10B981" />
+      <stop offset="50%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#EC4899" />
+    </linearGradient>
+    <linearGradient id="nb-arc-2" x1="14" y1="18" x2="50" y2="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="16" fill="url(#nb-bg)" stroke="#6366F1" stroke-opacity="0.38" stroke-width="2" />
+  <!-- Bridge Arch & Neural Links -->
+  <path d="M16 44V22C16 19.8 18.6 18.6 20.3 20L43.7 44C45.4 45.4 48 44.2 48 42V20" stroke="url(#nb-arc-1)" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M16 28C22 17 42 17 48 28" stroke="url(#nb-arc-2)" stroke-width="2.6" stroke-linecap="round" stroke-opacity="0.85" />
+  <!-- 4 AI Connector Nodes (ChatGPT Emerald, Claude Amber, Gemini Blue, Antigravity Violet) -->
+  <circle cx="16" cy="44" r="4.2" fill="#10B981" stroke="#090E1D" stroke-width="1.6" />
+  <circle cx="16" cy="20" r="4.2" fill="#F59E0B" stroke="#090E1D" stroke-width="1.6" />
+  <circle cx="48" cy="20" r="4.2" fill="#3B82F6" stroke="#090E1D" stroke-width="1.6" />
+  <circle cx="48" cy="44" r="4.2" fill="#8B5CF6" stroke="#090E1D" stroke-width="1.6" />
+  <!-- Central Orchestrator Core -->
+  <circle cx="32" cy="32" r="4.4" fill="#F8FAFC" stroke="#6366F1" stroke-width="2" />
+</svg>
