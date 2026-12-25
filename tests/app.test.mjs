@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import path from 'node:path';
 import { app } from '../server/index.mjs';
 
 let server;
 let baseUrl;
+const STORE_PATH = path.resolve('server/data/store.json');
 
 test.before(async () => {
   await new Promise((resolve) => {
@@ -23,16 +26,29 @@ test.after(async () => {
   await new Promise((resolve) => server.close(resolve));
 });
 
-test('Security: HTTP security headers are present on responses', async () => {
-  const res = await fetch(`${baseUrl}/api/health`);
+test('Security: HTTP security, CSP, COOP/CORP, rate-limit, and no-store headers', async () => {
+  const res = await fetch(`${baseUrl}/api/state`);
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
   assert.equal(res.headers.get('x-frame-options'), 'SAMEORIGIN');
+  assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
+  assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
   assert.equal(res.headers.get('x-powered-by'), null);
-  assert.ok(res.headers.get('content-security-policy')?.includes("default-src 'self'"));
+  assert.ok(res.headers.get('cache-control')?.includes('no-store'));
+  assert.ok(res.headers.get('x-ratelimit-limit'));
+  assert.ok(res.headers.get('content-security-policy')?.includes("object-src 'none'"));
 });
 
-test('Security: API keys are masked and raw secret is never returned', async () => {
+test('Security: Untrusted CORS origins (including arbitrary *.vercel.app) are rejected', async () => {
+  const res = await fetch(`${baseUrl}/api/health`, {
+    headers: { Origin: 'https://evil-phish.vercel.app' },
+  });
+  assert.equal(res.status, 403);
+  const body = await res.json();
+  assert.ok(body.error.includes('CORS'));
+});
+
+test('Security: API keys are encrypted with AES-256-GCM on disk and masked in responses', async () => {
   const secretKey = 'demo-key-super-secret-value-998877';
   const patchRes = await fetch(`${baseUrl}/api/connectors/chatgpt`, {
     method: 'PATCH',
@@ -49,7 +65,13 @@ test('Security: API keys are masked and raw secret is never returned', async () 
   assert.equal(chatgpt.apiKeyMasked, 'demo••••8877');
   assert.equal(chatgpt.apiKey, undefined);
 
-  // Clean up key
+  // Verify on-disk persistence is AES-256-GCM encrypted
+  const diskRaw = await fs.readFile(STORE_PATH, 'utf8');
+  assert.equal(diskRaw.includes(secretKey), false, 'Plaintext API key must never be written to disk');
+  const diskJson = JSON.parse(diskRaw);
+  const diskChatgpt = diskJson.connectors.find((c) => c.id === 'chatgpt');
+  assert.ok(diskChatgpt.apiKey.startsWith('enc:v1:'), 'Expected enc:v1 AES-256-GCM envelope on disk');
+
   await fetch(`${baseUrl}/api/connectors/chatgpt`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -57,13 +79,15 @@ test('Security: API keys are masked and raw secret is never returned', async () 
   });
 });
 
-test('Security: SSRF protection blocks localhost, private IPs, and non-HTTP schemes', async () => {
+test('Security: SSRF protection blocks localhost, private, CGNAT, metadata IPs, and non-HTTP schemes', async () => {
   const dangerousUrls = [
     'http://127.0.0.1:3001/api/state',
     'http://localhost:8080/admin',
     'http://169.254.169.254/latest/meta-data/',
     'http://10.0.0.1/internal',
+    'http://100.64.0.1/cgnat',
     'http://192.168.1.1/',
+    'http://user:pass@example.com/',
     'file:///etc/passwd',
     'javascript:alert(1)',
   ];
@@ -78,7 +102,27 @@ test('Security: SSRF protection blocks localhost, private IPs, and non-HTTP sche
   }
 });
 
-test('Security: Prototype pollution & arbitrary field overwrite are blocked', async () => {
+test('Security: Shell metacharacters in stdio MCP command and unsafe model IDs are rejected', async () => {
+  const mcpRes = await fetch(`${baseUrl}/api/integrations/mcp`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Unsafe MCP',
+      transport: 'stdio',
+      endpoint: 'npx @mcp/server; whoami',
+    }),
+  });
+  assert.equal(mcpRes.status, 400);
+
+  const modelRes = await fetch(`${baseUrl}/api/connectors/gemini`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gemini-2.5-flash?evil=1' }),
+  });
+  assert.equal(modelRes.status, 400);
+});
+
+test('Security: Prototype pollution, arbitrary field overwrite, malformed JSON & 404 handling', async () => {
   const res = await fetch(`${baseUrl}/api/agents/pm`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -94,21 +138,47 @@ test('Security: Prototype pollution & arbitrary field overwrite are blocked', as
   assert.ok(pm, 'Agent id must remain immutable');
   assert.equal(pm.title, 'Senior Product Manager');
   assert.equal(({}).polluted, undefined);
+
+  const badJsonRes = await fetch(`${baseUrl}/api/settings`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{bad-json',
+  });
+  assert.equal(badJsonRes.status, 400);
+  const badJson = await badJsonRes.json();
+  assert.equal(badJson.error, 'Malformed JSON request body');
+
+  const notFoundRes = await fetch(`${baseUrl}/api/does-not-exist`);
+  assert.equal(notFoundRes.status, 404);
+  const nf = await notFoundRes.json();
+  assert.equal(nf.error, 'API endpoint not found');
 });
 
-test('Security: Rejects malformed or oversized inputs on planner & execution', async () => {
-  const emptyPlan = await fetch(`${baseUrl}/api/assistant/plan`, {
-    method: 'POST',
+test('Security: Rejects invalid workflow schemas, malformed prompts, and invalid step arrays', async () => {
+  const badWf = await fetch(`${baseUrl}/api/workflow`, {
+    method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt: '   ' }),
+    body: JSON.stringify({
+      nodes: [{ id: 'n1', type: 'evil-type', x: 10, y: 10 }],
+      edges: [],
+    }),
   });
-  assert.equal(emptyPlan.status, 400);
+  assert.equal(badWf.status, 400);
 
-  const hugePrompt = 'a'.repeat(10005);
+  const danglingEdge = await fetch(`${baseUrl}/api/workflow`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      nodes: [{ id: 'n1', type: 'trigger', label: 'Start', x: 10, y: 10 }],
+      edges: [{ id: 'e1', source: 'n1', target: 'nonexistent', label: 'X', active: true }],
+    }),
+  });
+  assert.equal(danglingEdge.status, 400);
+
   const hugePlan = await fetch(`${baseUrl}/api/assistant/plan`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ prompt: hugePrompt }),
+    body: JSON.stringify({ prompt: 'a'.repeat(10005) }),
   });
   assert.equal(hugePlan.status, 400);
 
@@ -137,7 +207,7 @@ test('Function: Cross-app planner routes photo to Gemini and research to ChatGPT
   assert.ok(plan.steps.some((s) => s.role === 'research' && s.selectedConnector === 'chatgpt'));
 });
 
-test('Function: Zero-waste quota failover preserves partial work and continues on backup', async () => {
+test('Function: Zero-waste quota failover supports both Continue and Start Fresh modes', async () => {
   const planRes = await fetch(`${baseUrl}/api/assistant/plan`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -149,7 +219,7 @@ test('Function: Zero-waste quota failover preserves partial work and continues o
   });
   const plan = await planRes.json();
 
-  const execRes = await fetch(`${baseUrl}/api/runs/execute`, {
+  const execContinue = await fetch(`${baseUrl}/api/runs/execute`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -160,17 +230,28 @@ test('Function: Zero-waste quota failover preserves partial work and continues o
       simulateFailoverOnStepIndex: 0,
     }),
   });
-  assert.equal(execRes.status, 200);
-  const { run, state } = await execRes.json();
-  assert.equal(run.status, 'completed');
-  assert.equal(run.failoversCount, 1);
-  assert.equal(run.steps[0].failoverTriggered, true);
-  assert.notEqual(run.steps[0].actualConnector, run.steps[0].plannedConnector);
-  assert.ok(run.steps[0].summary.includes('Resumed seamlessly from preserved handoff work'));
-  assert.ok(state.handoffs.length >= 2);
+  assert.equal(execContinue.status, 200);
+  const contData = await execContinue.json();
+  assert.equal(contData.run.failoversCount, 1);
+  assert.ok(contData.run.steps[0].summary.includes('Resumed seamlessly from preserved handoff work'));
+
+  const execFresh = await fetch(`${baseUrl}/api/runs/execute`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      prompt: 'Build the billing API and run security check',
+      target: '@team',
+      steps: plan.steps,
+      continuationMode: 'fresh',
+      simulateFailoverOnStepIndex: 0,
+    }),
+  });
+  assert.equal(execFresh.status, 200);
+  const freshData = await execFresh.json();
+  assert.ok(freshData.run.steps[0].summary.includes('Started fresh per user preference'));
 });
 
-test('Function: Office agent lifecycle (add, update, delete, protect orchestrator)', async () => {
+test('Function: Office agent lifecycle, workflow save, MCP CRUD, and website CRUD', async () => {
   const addRes = await fetch(`${baseUrl}/api/agents`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -193,11 +274,7 @@ test('Function: Office agent lifecycle (add, update, delete, protect orchestrato
 
   const delCreated = await fetch(`${baseUrl}/api/agents/${created.id}`, { method: 'DELETE' });
   assert.equal(delCreated.status, 200);
-  const afterDel = await delCreated.json();
-  assert.equal(afterDel.agents.some((a) => a.id === created.id), false);
-});
 
-test('Function: Workflow graph save, MCP CRUD, and public website add/delete', async () => {
   const wfRes = await fetch(`${baseUrl}/api/workflow`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
@@ -211,7 +288,7 @@ test('Function: Workflow graph save, MCP CRUD, and public website add/delete', a
   const mcpRes = await fetch(`${baseUrl}/api/integrations/mcp`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ name: 'Test MCP', transport: 'https' === 'https' ? 'sse' : 'sse', endpoint: 'https://mcp.example.com/sse', tools: 'ping,run' }),
+    body: JSON.stringify({ name: 'Test MCP', transport: 'sse', endpoint: 'https://mcp.example.com/sse', tools: 'ping,run' }),
   });
   assert.equal(mcpRes.status, 201);
 

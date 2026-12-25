@@ -90,10 +90,10 @@ nexus-ai-bridge/
 
 This repository contains **zero hardcoded secrets or API keys**. Runtime secrets entered in the UI are protected by:
 
-- **Secret Masking & Isolation:** Raw API keys are stored only in local runtime state (`server/data/store.json`, excluded via `.gitignore`) and stripped by `sanitizeStateForClient()` so no API response ever echoes a raw key.
-- **SSRF Protection:** All website URLs and HTTP/SSE MCP endpoints pass `assertSafePublicHttpUrl()` (blocks `localhost`, `.local`/`.internal`, RFC1918 private ranges, cloud metadata `169.254.169.254`, non-HTTP schemes, embedded URL credentials, and DNS-resolved private IPs).
-- **HTTP Hardening:** Sends strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `Referrer-Policy`, and `Permissions-Policy` headers, disables `X-Powered-By`, restricts CORS origins, and applies per-IP API rate limiting.
-- **Input & Prototype Safety:** Every `POST`/`PATCH`/`PUT` route uses `pickFields()` allowlists and payload bounds to block prototype pollution (`__proto__`, `constructor`, `prototype`) and immutable ID overwrites.
+- **AES-256-GCM Encryption at Rest & Secret Masking:** API keys entered at runtime are encrypted on disk (`enc:v1:...` via `AES-256-GCM` with `server/data/.master.key` or `NEXUS_MASTER_KEY`, excluded via `.gitignore`), decrypted only in-memory before provider calls, sent to Gemini via `x-goog-api-key` header (never URL query strings), and stripped by `sanitizeStateForClient()` so raw keys are never returned to clients.
+- **SSRF & Command Injection Protection:** Website URLs and HTTP/SSE MCP endpoints pass `assertSafePublicHttpUrl()` (blocks `localhost`, `.local`/`.internal`, RFC1918, CGNAT `100.64.0.0/10`, cloud metadata `169.254.169.254`, embedded credentials, non-HTTP schemes, and DNS-resolved private IPs). `stdio` MCP commands block shell metacharacters.
+- **HTTP & CORS Hardening:** Enforces strict `Content-Security-Policy` (`object-src 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: SAMEORIGIN`, `COOP`/`CORP`, `Cache-Control: no-store` on `/api/*`, disables `X-Powered-By`, rejects untrusted origins (no wildcard `*.vercel.app`), applies bounded per-IP rate limiting, and returns sanitized JSON error responses without stack traces.
+- **Input, Schema & Concurrency Safety:** Every `POST`/`PATCH`/`PUT` route enforces strict `pickFields()` allowlists, workflow node/edge schema checks, connector referential integrity, `25s` upstream provider timeouts, and serialized atomic store writes.
 
 ---
 

@@ -2,8 +2,11 @@
  * Executes a task step against either a live AI provider API (when apiKey + preferLive are enabled)
  * or the local NexusBridge Intelligence Simulator.
  *
- * If a live provider returns 429 / insufficient_quota, throws a QuotaExhaustedError so the
- * orchestrator can preserve partial work and fail over seamlessly.
+ * Security & Reliability:
+ * - Strict 25s AbortController timeout on all upstream provider requests.
+ * - Sends Gemini API key via `x-goog-api-key` header instead of URL query string.
+ * - Validates model identifiers against strict safe character patterns.
+ * - Throws QuotaExhaustedError on HTTP 429/402/529 so the orchestrator fails over cleanly.
  */
 
 export class QuotaExhaustedError extends Error {
@@ -11,6 +14,23 @@ export class QuotaExhaustedError extends Error {
     super(message);
     this.name = 'QuotaExhaustedError';
     this.partialWork = partialWork;
+  }
+}
+
+const SAFE_MODEL_RE = /^[a-zA-Z0-9._:/-]{1,80}$/;
+
+function assertSafeModel(model, fallback) {
+  if (typeof model === 'string' && SAFE_MODEL_RE.test(model)) return model;
+  return fallback;
+}
+
+async function fetchWithTimeout(url, options, timeoutMs = 25_000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -39,8 +59,7 @@ export async function executeConnectorStep({
     return executeLiveProvider({ connector, role, prompt, systemContext });
   }
 
-  // Simulated / Bridge execution mode (zero cost, realistic multi-model orchestration)
-  await new Promise((r) => setTimeout(r, 420 + Math.floor(Math.random() * 280)));
+  await new Promise((r) => setTimeout(r, 320 + Math.floor(Math.random() * 200)));
   return generateBridgeOutput({
     connector,
     role,
@@ -57,14 +76,15 @@ async function executeLiveProvider({ connector, role, prompt, systemContext }) {
   const key = connector.apiKey.trim();
 
   if (connector.id === 'chatgpt') {
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    const model = assertSafeModel(connector.model, 'gpt-4o');
+    const res = await fetchWithTimeout('https://api.openai.com/v1/chat/completions', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${key}`,
       },
       body: JSON.stringify({
-        model: connector.model || 'gpt-4o',
+        model,
         messages: [
           { role: 'system', content: systemContext },
           { role: 'user', content: prompt },
@@ -76,8 +96,7 @@ async function executeLiveProvider({ connector, role, prompt, systemContext }) {
       throw new QuotaExhaustedError(`OpenAI quota/rate limit reached (${res.status}).`);
     }
     if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`OpenAI API error ${res.status}: ${txt.slice(0, 200)}`);
+      throw new Error(`OpenAI API request failed with status ${res.status}.`);
     }
     const data = await res.json();
     const content = data.choices?.[0]?.message?.content || 'No content returned.';
@@ -86,7 +105,8 @@ async function executeLiveProvider({ connector, role, prompt, systemContext }) {
   }
 
   if (connector.id === 'claude') {
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
+    const model = assertSafeModel(connector.model, 'claude-sonnet-4-20250514');
+    const res = await fetchWithTimeout('https://api.anthropic.com/v1/messages', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -94,7 +114,7 @@ async function executeLiveProvider({ connector, role, prompt, systemContext }) {
         'anthropic-version': '2023-06-01',
       },
       body: JSON.stringify({
-        model: connector.model || 'claude-sonnet-4-20250514',
+        model,
         max_tokens: 700,
         system: systemContext,
         messages: [{ role: 'user', content: prompt }],
@@ -104,8 +124,7 @@ async function executeLiveProvider({ connector, role, prompt, systemContext }) {
       throw new QuotaExhaustedError(`Anthropic quota/rate limit reached (${res.status}).`);
     }
     if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Anthropic API error ${res.status}: ${txt.slice(0, 200)}`);
+      throw new Error(`Anthropic API request failed with status ${res.status}.`);
     }
     const data = await res.json();
     const content = data.content?.map((c) => c.text).join('\n') || 'No content returned.';
@@ -114,11 +133,14 @@ async function executeLiveProvider({ connector, role, prompt, systemContext }) {
   }
 
   if (connector.id === 'gemini') {
-    const model = connector.model || 'gemini-2.5-flash';
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(key)}`;
-    const res = await fetch(url, {
+    const model = assertSafeModel(connector.model, 'gemini-2.5-flash');
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const res = await fetchWithTimeout(url, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': key,
+      },
       body: JSON.stringify({
         contents: [{ parts: [{ text: `${systemContext}\n\nUser Task:\n${prompt}` }] }],
       }),
@@ -127,8 +149,7 @@ async function executeLiveProvider({ connector, role, prompt, systemContext }) {
       throw new QuotaExhaustedError(`Gemini API quota/rate limit reached (${res.status}).`);
     }
     if (!res.ok) {
-      const txt = await res.text();
-      throw new Error(`Gemini API error ${res.status}: ${txt.slice(0, 200)}`);
+      throw new Error(`Gemini API request failed with status ${res.status}.`);
     }
     const data = await res.json();
     const content = data.candidates?.[0]?.content?.parts?.map((p) => p.text).join('\n') || 'No content returned.';
@@ -136,8 +157,15 @@ async function executeLiveProvider({ connector, role, prompt, systemContext }) {
     return { mode: 'live', output: content, tokensUsed: tokens };
   }
 
-  // Fallback to bridge mode for Antigravity local bridge
-  return generateBridgeOutput({ connector, role, agentName: connector.name, prompt, previousContext, handoffWork, continuationMode });
+  return generateBridgeOutput({
+    connector,
+    role,
+    agentName: connector.name,
+    prompt,
+    previousContext,
+    handoffWork,
+    continuationMode,
+  });
 }
 
 function generateBridgeOutput({
@@ -183,7 +211,7 @@ function generateBridgeOutput({
     security:
       `${handoffNote}[${connector.name} • Security & Compliance Audit — ${agentName}]\n` +
       `• Audited pipeline artifacts for: "${snippet}"\n` +
-      `• Checks Passed: API key masking at rest, CORS origin hygiene, MCP tool permission scoping, prompt injection boundary.\n` +
+      `• Checks Passed: AES-256-GCM key encryption at rest, strict CORS origin hygiene, SSRF & MCP boundary checks.\n` +
       `• Risk Rating: Low (0 critical findings). Approved for deployment.${toolLine}`,
     marketing:
       `${handoffNote}[${connector.name} • Growth & Positioning — ${agentName}]\n` +
